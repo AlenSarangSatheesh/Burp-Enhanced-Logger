@@ -848,8 +848,9 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         # JSON detection
         if (stripped.startswith('{') or stripped.startswith('[')):
             try:
-                json.loads(stripped)  # validate
-                self._tokenize_json(stripped, segments)
+                parsed = json.loads(stripped)  # validate
+                pretty_json = json.dumps(parsed, indent=4, ensure_ascii=False)
+                self._tokenize_json(pretty_json, segments)
                 return
             except:
                 pass
@@ -868,7 +869,8 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         """Walk through JSON text character by character and colorize."""
         i = 0
         n = len(text)
-        # Track whether the next string is a key (after { or ,)
+        # Track whether we are in an object or array context
+        context_stack = []
         expect_key = False
         while i < n:
             ch = text[i]
@@ -877,12 +879,20 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
                 segments.append((ch, self._style_body))
                 i += 1
             # Structural characters
-            elif ch in '{[':
+            elif ch == '{':
                 segments.append((ch, self._style_json_punct))
-                expect_key = (ch == '{')
+                context_stack.append('}')
+                expect_key = True
+                i += 1
+            elif ch == '[':
+                segments.append((ch, self._style_json_punct))
+                context_stack.append(']')
+                expect_key = False
                 i += 1
             elif ch in '}]':
                 segments.append((ch, self._style_json_punct))
+                if context_stack and context_stack[-1] == ch:
+                    context_stack.pop()
                 expect_key = False
                 i += 1
             elif ch == ':':
@@ -891,7 +901,10 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
                 i += 1
             elif ch == ',':
                 segments.append((ch, self._style_json_punct))
-                expect_key = True
+                if context_stack and context_stack[-1] == '}':
+                    expect_key = True
+                else:
+                    expect_key = False
                 i += 1
             # Strings
             elif ch == '"':
