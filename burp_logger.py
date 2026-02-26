@@ -17,6 +17,8 @@ from javax.swing.event import ListSelectionListener
 from java.awt import (BorderLayout, Font, GridBagLayout, GridBagConstraints, 
                       Insets, FlowLayout, Dimension, GridLayout, Color)
 from java.awt.event import MouseAdapter, ActionListener, KeyEvent
+from java.awt.datatransfer import StringSelection
+from java.awt import Toolkit
 from java.io import File, BufferedWriter, FileWriter
 from java.util import ArrayList
 from java.net import URL
@@ -24,6 +26,7 @@ from java.lang import String, Integer
 import datetime
 import re
 import json
+import base64
 
 # --- Configuration Storage ---
 class FilterConfig:
@@ -288,6 +291,7 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         req_header = self._create_pane_header("Request", self.request_area)
         req_panel.add(req_header, BorderLayout.NORTH)
         req_panel.add(request_scroll, BorderLayout.CENTER)
+        self.request_area.addMouseListener(self._PaneMouseListener(self, self.request_area))
         
         self.response_area = WrapTextPane()
         self.response_area.setEditable(False)
@@ -300,6 +304,7 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         res_header = self._create_pane_header("Response", self.response_area)
         res_panel.add(res_header, BorderLayout.NORTH)
         res_panel.add(response_scroll, BorderLayout.CENTER)
+        self.response_area.addMouseListener(self._PaneMouseListener(self, self.response_area))
         
         req_res_split_pane = JSplitPane(JSplitPane.HORIZONTAL_SPLIT, req_panel, res_panel)
         req_res_split_pane.setResizeWeight(0.5) # Balance it 50/50
@@ -460,6 +465,141 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         pane._match_lbl.setText("0")
         pane.getHighlighter().removeAllHighlights()
 
+    # --- Text Pane Right-Click: Decode Selection ---
+
+    class _PaneMouseListener(MouseAdapter):
+        """Right-click listener for request/response text panes."""
+        def __init__(self, extender, pane):
+            self.extender = extender
+            self.pane = pane
+
+        def mousePressed(self, event):
+            self._checkPopup(event)
+
+        def mouseReleased(self, event):
+            self._checkPopup(event)
+
+        def _checkPopup(self, event):
+            if event.isPopupTrigger():
+                selected = self.pane.getSelectedText()
+                if selected:
+                    popup = JPopupMenu()
+                    decode_item = JMenuItem("Decode Selection")
+                    decode_item.addActionListener(lambda e: self.extender._decode_selection(self.pane))
+                    popup.add(decode_item)
+                    popup.show(event.getComponent(), event.getX(), event.getY())
+
+    def _copy_text_to_clipboard(self, text):
+        """Copy arbitrary text to the system clipboard."""
+        clipboard = Toolkit.getDefaultToolkit().getSystemClipboard()
+        clipboard.setContents(StringSelection(text), None)
+
+    def _decode_selection(self, pane):
+        """Decode the selected text trying URL, base64, HTML entity decoding."""
+        selected = pane.getSelectedText()
+        if not selected:
+            return
+
+        decoded = self._try_decode(selected)
+
+        if decoded == selected:
+            JOptionPane.showMessageDialog(
+                self.main_panel,
+                "No encoding detected — text is already plaintext.",
+                "Decode Result",
+                JOptionPane.INFORMATION_MESSAGE)
+            return
+
+        # Show decoded text in a scrollable dialog
+        text_area = JTextArea(decoded)
+        text_area.setEditable(False)
+        text_area.setFont(Font("Monospaced", Font.PLAIN, 12))
+        text_area.setLineWrap(True)
+        text_area.setWrapStyleWord(True)
+        scroll = JScrollPane(text_area)
+        scroll.setPreferredSize(Dimension(550, 300))
+
+        # Also copy to clipboard automatically
+        self._copy_text_to_clipboard(decoded)
+
+        JOptionPane.showMessageDialog(
+            self.main_panel,
+            scroll,
+            "Decoded (copied to clipboard)",
+            JOptionPane.INFORMATION_MESSAGE)
+
+    def _try_decode(self, text):
+        """Attempt to decode text through multiple encoding layers.
+        
+        Tries: URL-decoding, base64, HTML entities.
+        Applies repeatedly until no further decoding is possible.
+        """
+        result = text
+        max_rounds = 5  # prevent infinite loops
+        for _ in range(max_rounds):
+            prev = result
+            # 1. URL decode (%XX sequences)
+            result = self._url_decode(result)
+            # 2. HTML entities (&amp; &#60; &#x3C; etc.)
+            result = self._html_entity_decode(result)
+            # 3. Base64 (only if the whole string looks like base64)
+            result = self._base64_decode(result)
+            if result == prev:
+                break
+        return result
+
+    def _url_decode(self, text):
+        """Decode percent-encoded (%XX) sequences."""
+        if '%' not in text:
+            return text
+        try:
+            from java.net import URLDecoder
+            return URLDecoder.decode(text, "UTF-8")
+        except:
+            return text
+
+    def _html_entity_decode(self, text):
+        """Decode HTML entities like &amp; &lt; &#60; &#x3C;"""
+        if '&' not in text:
+            return text
+        # Named entities
+        entities = {
+            '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"',
+            '&apos;': "'", '&nbsp;': ' ', '&#39;': "'"
+        }
+        result = text
+        for entity, char in entities.items():
+            result = result.replace(entity, char)
+        # Numeric decimal &#NNN;
+        result = re.sub(r'&#(\d+);', lambda m: chr(int(m.group(1))), result)
+        # Numeric hex &#xHHHH;
+        result = re.sub(r'&#x([0-9a-fA-F]+);', lambda m: chr(int(m.group(1), 16)), result)
+        return result
+
+    def _base64_decode(self, text):
+        """Decode base64 if the text looks like valid base64."""
+        stripped = text.strip()
+        if len(stripped) < 4:
+            return text
+        # Quick check: only valid base64 characters
+        if not re.match(r'^[A-Za-z0-9+/=\r\n]+$', stripped):
+            return text
+        # Must have reasonable length (multiple of 4 after removing whitespace)
+        clean = re.sub(r'\s', '', stripped)
+        if len(clean) % 4 != 0:
+            return text
+        try:
+            decoded_bytes = base64.b64decode(clean)
+            # Verify result is printable text (not binary)
+            decoded_str = decoded_bytes.decode('utf-8')
+            # If more than 30% non-printable, it's probably binary, skip
+            printable_count = sum(1 for c in decoded_str if c.isprintable() or c in '\n\r\t')
+            if printable_count < len(decoded_str) * 0.7:
+                return text
+            return decoded_str
+        except:
+            return text
+
     def open_settings_dialog(self, event):
         """Open a settings dialog to configure export path."""
         dialog = JDialog(SwingUtilities.getWindowAncestor(self.main_panel), "Settings", True)
@@ -508,9 +648,26 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         send_intruder = JMenuItem("Send to Intruder")
         send_intruder.addActionListener(lambda x: self.send_to_tool("intruder"))
         
+        copy_url = JMenuItem("Copy URL")
+        copy_url.addActionListener(lambda x: self._copy_selected_url())
+        
         popup.add(send_repeater)
         popup.add(send_intruder)
+        popup.addSeparator()
+        popup.add(copy_url)
         popup.show(event.getComponent(), event.getX(), event.getY())
+
+    def _copy_selected_url(self):
+        """Copy the URL (path) of the selected table row to the system clipboard."""
+        selected_rows = self.log_table.getSelectedRows()
+        if not selected_rows:
+            return
+        view_row = selected_rows[0]
+        model_row = self.log_table.convertRowIndexToModel(view_row)
+        entry = self.log_entries[model_row]
+        url_str = entry.url if entry.url else ""
+        clipboard = Toolkit.getDefaultToolkit().getSystemClipboard()
+        clipboard.setContents(StringSelection(url_str), None)
 
     def send_to_tool(self, tool_name):
         selected_rows = self.log_table.getSelectedRows()
