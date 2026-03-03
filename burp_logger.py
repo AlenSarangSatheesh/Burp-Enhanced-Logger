@@ -27,6 +27,8 @@ import datetime
 import re
 import json
 import base64
+import math
+import hashlib
 
 # --- Configuration Storage ---
 class FilterConfig:
@@ -168,7 +170,19 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         print("[+] Enhanced Logger ready. (Proxy Mode: Captures all, optional Scope filter)")
     
     def create_ui(self):
-        self.main_panel = self.create_main_log_panel()
+        # Root container: a JTabbedPane holding Logger + Sessions
+        self.tabs = JTabbedPane()
+        self.logger_panel = self.create_main_log_panel()
+        self.tabs.addTab("Logger", self.logger_panel)
+
+        # Build the Sessions tab
+        self.session_entries = []          # list of SessionEvent objects
+        self.session_hosts = {}            # host -> {cookie_name -> [values]}
+        self.session_token_names = set()   # track known token/cookie names
+        self.sessions_panel = self.create_sessions_panel()
+        self.tabs.addTab("Sessions", self.sessions_panel)
+
+        self.main_panel = self.tabs
     
     def create_main_log_panel(self):
         panel = JPanel(BorderLayout())
@@ -750,6 +764,9 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
             msg_copy = self._callbacks.saveBuffersToTempFiles(messageInfo)
             pre_calculated_entry = LogEntry(msg_copy, self._helpers, 0, self._callbacks)
             
+            # Extract session events from request cookies + response Set-Cookie
+            session_events = self._extract_session_events(pre_calculated_entry)
+            
             def update_ui():
                 try:
                     # FIX: Correct table model sync when deleting old rows
@@ -765,6 +782,16 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
                     
                     self.table_model.fireTableRowsInserted(row_index, row_index)
                     self.update_stats_label()
+                    
+                    # Update Sessions tab
+                    if session_events:
+                        for evt in session_events:
+                            self.session_entries.append(evt)
+                        if len(self.session_entries) > 5000:
+                            excess = len(self.session_entries) - 5000
+                            del self.session_entries[:excess]
+                        self.session_table_model.fireTableDataChanged()
+                        self._update_session_stats()
                 except Exception as e:
                     print("[-] Error logging request: " + str(e))
             
@@ -1265,6 +1292,557 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         except Exception as e:
             JOptionPane.showMessageDialog(self.main_panel, "Export failed: %s" % str(e), "Error", JOptionPane.ERROR_MESSAGE)
 
+    # =====================================================================
+    #  S E S S I O N S   T A B
+    # =====================================================================
+
+    def create_sessions_panel(self):
+        """Build the full Sessions analysis UI."""
+        panel = JPanel(BorderLayout())
+
+        # --- Styles specific to sessions detail pane ---
+        self._style_session_label = SimpleAttributeSet()
+        StyleConstants.setForeground(self._style_session_label, Color(180, 180, 180))
+        StyleConstants.setBold(self._style_session_label, True)
+
+        self._style_session_value = SimpleAttributeSet()
+        StyleConstants.setForeground(self._style_session_value, Color(130, 210, 255))
+
+        self._style_session_warn = SimpleAttributeSet()
+        StyleConstants.setForeground(self._style_session_warn, Color(255, 120, 120))
+        StyleConstants.setBold(self._style_session_warn, True)
+
+        self._style_session_good = SimpleAttributeSet()
+        StyleConstants.setForeground(self._style_session_good, Color(120, 220, 120))
+        StyleConstants.setBold(self._style_session_good, True)
+
+        self._style_session_info = SimpleAttributeSet()
+        StyleConstants.setForeground(self._style_session_info, Color(255, 179, 71))
+
+        # --- Toolbar ---
+        toolbar = JPanel()
+        toolbar.setLayout(BoxLayout(toolbar, BoxLayout.X_AXIS))
+        toolbar.setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5))
+
+        clear_sess_btn = JButton("Clear Sessions", actionPerformed=self._clear_sessions)
+        toolbar.add(clear_sess_btn)
+        toolbar.add(Box.createHorizontalStrut(10))
+
+        export_sess_btn = JButton("Export Report", actionPerformed=self._export_session_report)
+        toolbar.add(export_sess_btn)
+        toolbar.add(Box.createHorizontalStrut(10))
+
+        # Host filter
+        toolbar.add(JLabel("Host Filter: "))
+        self.session_host_filter = JTextField(15)
+        self.session_host_filter.setMaximumSize(Dimension(200, 25))
+        self.session_host_filter.setToolTipText("Filter by host (substring match)")
+        self.session_host_filter.addActionListener(lambda e: self._filter_sessions())
+        toolbar.add(self.session_host_filter)
+        toolbar.add(Box.createHorizontalStrut(5))
+
+        filter_sess_btn = JButton("Apply", actionPerformed=lambda e: self._filter_sessions())
+        toolbar.add(filter_sess_btn)
+        toolbar.add(Box.createHorizontalStrut(15))
+
+        # Token name filter (combo)
+        toolbar.add(JLabel("Token: "))
+        self.session_token_combo = JComboBox(DefaultComboBoxModel(["All"]))
+        self.session_token_combo.setMaximumSize(Dimension(180, 25))
+        self.session_token_combo.addActionListener(lambda e: self._filter_sessions())
+        toolbar.add(self.session_token_combo)
+
+        toolbar.add(Box.createHorizontalGlue())
+
+        # Stats label
+        self.session_stats_lbl = JLabel("Events: 0 | Hosts: 0 | Tokens: 0")
+        self.session_stats_lbl.setBorder(BorderFactory.createEmptyBorder(0, 10, 0, 10))
+        toolbar.add(self.session_stats_lbl)
+
+        # --- Table ---
+        self.session_table_model = SessionTableModel(self.session_entries)
+        self.session_table = JTable(self.session_table_model)
+        self.session_sorter = TableRowSorter(self.session_table_model)
+        self.session_table.setRowSorter(self.session_sorter)
+        self.session_table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION)
+        self.session_table.setAutoResizeMode(JTable.AUTO_RESIZE_NEXT_COLUMN)
+
+        # Column widths
+        s_col_model = self.session_table.getColumnModel()
+        # Columns: #(0) Time(1) Host(2) Event(3) Token Name(4) Token Value(5) Flags(6)
+        s_col_widths = {0: 35, 1: 70, 3: 90, 6: 130}
+        for ci, w in s_col_widths.items():
+            col = s_col_model.getColumn(ci)
+            col.setPreferredWidth(w)
+            col.setMaxWidth(w + 40)
+        s_col_model.getColumn(2).setPreferredWidth(150)
+        s_col_model.getColumn(4).setPreferredWidth(120)
+        s_col_model.getColumn(5).setPreferredWidth(350)
+
+        class SessionSelectionListener(ListSelectionListener):
+            def __init__(self, extender):
+                self.extender = extender
+            def valueChanged(self, event):
+                if not event.getValueIsAdjusting():
+                    row = self.extender.session_table.getSelectedRow()
+                    if row != -1:
+                        model_row = self.extender.session_table.convertRowIndexToModel(row)
+                        self.extender._show_session_details(model_row)
+
+        self.session_table.getSelectionModel().addListSelectionListener(SessionSelectionListener(self))
+        table_scroll = JScrollPane(self.session_table)
+
+        # --- Detail pane ---
+        self.session_detail_pane = WrapTextPane()
+        self.session_detail_pane.setEditable(False)
+        self.session_detail_pane.setFont(Font("Monospaced", Font.PLAIN, 12))
+        self.session_detail_pane.setBackground(Color(30, 30, 30))
+        detail_scroll = JScrollPane(self.session_detail_pane)
+        detail_scroll.setBorder(BorderFactory.createMatteBorder(1, 0, 0, 0, Color(80, 80, 80)))
+
+        detail_panel = JPanel(BorderLayout())
+        detail_lbl = JLabel("  Session Event Details")
+        detail_lbl.setFont(Font("SansSerif", Font.BOLD, 11))
+        detail_panel.add(detail_lbl, BorderLayout.NORTH)
+        detail_panel.add(detail_scroll, BorderLayout.CENTER)
+
+        split = JSplitPane(JSplitPane.VERTICAL_SPLIT, table_scroll, detail_panel)
+        split.setDividerLocation(300)
+
+        panel.add(toolbar, BorderLayout.NORTH)
+        panel.add(split, BorderLayout.CENTER)
+        return panel
+
+    # --- Session event extraction ---
+
+    def _extract_session_events(self, log_entry):
+        """Parse cookies from request Cookie header and response Set-Cookie headers."""
+        events = []
+        host = log_entry.host or "Unknown"
+        url = log_entry.url or ""
+        timestamp = log_entry.timestamp
+
+        if host not in self.session_hosts:
+            self.session_hosts[host] = {}
+
+        # 1. Request cookies (Cookie: header)
+        req_cookies = self._parse_request_cookies(log_entry.request_headers)
+        for name, value in req_cookies.items():
+            prev_values = self.session_hosts[host].get(name, [])
+            event_type = "Sent"
+            if not prev_values:
+                event_type = "New (Req)"
+            elif prev_values and prev_values[-1] != value:
+                event_type = "Changed (Req)"
+            flags = self._analyze_token(name, value)
+            evt = SessionEvent(
+                entry_id=0, timestamp=timestamp, host=host,
+                event_type=event_type, token_name=name, token_value=value,
+                url=url, flags=flags,
+                prev_value=prev_values[-1] if prev_values else "",
+                raw_header="Cookie", attributes=""
+            )
+            events.append(evt)
+            # Track
+            if name not in self.session_hosts[host]:
+                self.session_hosts[host][name] = []
+            self.session_hosts[host][name].append(value)
+            self.session_token_names.add(name)
+
+        # 2. Response Set-Cookie headers
+        set_cookies = self._parse_set_cookie_headers(log_entry.response_headers)
+        for sc in set_cookies:
+            name = sc['name']
+            value = sc['value']
+            attrs = sc['attributes']
+            prev_values = self.session_hosts[host].get(name, [])
+
+            # Determine event type
+            if not value or value == '""' or value == "deleted":
+                event_type = "Expired/Deleted"
+            elif not prev_values:
+                event_type = "New"
+            elif prev_values[-1] != value:
+                event_type = "Renewed"
+            else:
+                event_type = "Set (unchanged)"
+
+            flags = self._analyze_token(name, value)
+            # Append attribute flags
+            attr_lower = attrs.lower()
+            if 'httponly' in attr_lower:
+                flags += " HttpOnly"
+            else:
+                flags += " !HttpOnly"
+            if 'secure' in attr_lower:
+                flags += " Secure"
+            else:
+                flags += " !Secure"
+            if 'samesite' in attr_lower:
+                ss_match = re.search(r'samesite\s*=\s*(\w+)', attr_lower)
+                if ss_match:
+                    flags += " SameSite=" + ss_match.group(1).capitalize()
+            else:
+                flags += " !SameSite"
+
+            evt = SessionEvent(
+                entry_id=0, timestamp=timestamp, host=host,
+                event_type=event_type, token_name=name, token_value=value,
+                url=url, flags=flags.strip(),
+                prev_value=prev_values[-1] if prev_values else "",
+                raw_header="Set-Cookie", attributes=attrs
+            )
+            events.append(evt)
+
+            if name not in self.session_hosts[host]:
+                self.session_hosts[host][name] = []
+            self.session_hosts[host][name].append(value)
+            self.session_token_names.add(name)
+
+        # Refresh token combo if new names discovered
+        if events:
+            self._refresh_token_combo()
+
+        return events
+
+    def _parse_request_cookies(self, headers_text):
+        """Extract name=value pairs from the Cookie: header."""
+        cookies = {}
+        if not headers_text:
+            return cookies
+        for line in headers_text.split('\n'):
+            if line.lower().startswith('cookie:'):
+                cookie_str = line.split(':', 1)[1].strip()
+                pairs = cookie_str.split(';')
+                for pair in pairs:
+                    pair = pair.strip()
+                    if '=' in pair:
+                        n, v = pair.split('=', 1)
+                        cookies[n.strip()] = v.strip()
+        return cookies
+
+    def _parse_set_cookie_headers(self, headers_text):
+        """Extract Set-Cookie headers and parse name, value, attributes."""
+        results = []
+        if not headers_text:
+            return results
+        for line in headers_text.split('\n'):
+            if line.lower().startswith('set-cookie:'):
+                cookie_str = line.split(':', 1)[1].strip()
+                parts = cookie_str.split(';')
+                if parts:
+                    nv = parts[0].strip()
+                    attrs = '; '.join(p.strip() for p in parts[1:]).strip()
+                    if '=' in nv:
+                        name, value = nv.split('=', 1)
+                        results.append({
+                            'name': name.strip(),
+                            'value': value.strip(),
+                            'attributes': attrs
+                        })
+        return results
+
+    def _analyze_token(self, name, value):
+        """Produce compact flags string: entropy, length, type heuristic."""
+        flags = []
+        if not value:
+            return "Empty"
+        # Length
+        vlen = len(value)
+        flags.append("len=%d" % vlen)
+        # Entropy
+        entropy = self._shannon_entropy(value)
+        flags.append("H=%.1f" % entropy)
+        # Heuristic: JWT?
+        if value.count('.') == 2 and len(value) > 40:
+            flags.append("JWT?")
+        # Heuristic: hex-like?
+        if vlen >= 16 and re.match(r'^[0-9a-fA-F]+$', value):
+            flags.append("Hex")
+        # Heuristic: base64-like?
+        elif vlen >= 16 and re.match(r'^[A-Za-z0-9+/=_-]+$', value) and entropy > 3.5:
+            flags.append("B64?")
+        # Known session names
+        name_lower = name.lower()
+        session_names = ['sessionid', 'sessid', 'jsessionid', 'phpsessid', 'sid',
+                         'aspsessionid', 'connect.sid', 'session', 'token',
+                         'access_token', 'refresh_token', 'auth', 'jwt', 'csrf',
+                         'xsrf', '_csrf', 'csrftoken', 'anti-forgery']
+        for sn in session_names:
+            if sn in name_lower:
+                flags.append("SessionID")
+                break
+        return " ".join(flags)
+
+    def _shannon_entropy(self, data):
+        """Calculate Shannon entropy of a string."""
+        if not data:
+            return 0.0
+        freq = {}
+        for ch in data:
+            freq[ch] = freq.get(ch, 0) + 1
+        length = float(len(data))
+        entropy = 0.0
+        for count in freq.values():
+            p = count / length
+            if p > 0:
+                entropy -= p * math.log(p, 2)
+        return entropy
+
+    def _refresh_token_combo(self):
+        """Update the token filter combo box with discovered token names."""
+        model = self.session_token_combo.getModel()
+        current = set()
+        for i in range(model.getSize()):
+            current.add(model.getElementAt(i))
+        for name in self.session_token_names:
+            if name not in current:
+                model.addElement(name)
+
+    def _update_session_stats(self):
+        """Update stats label on the sessions toolbar."""
+        hosts = set()
+        tokens = set()
+        for evt in self.session_entries:
+            hosts.add(evt.host)
+            tokens.add(evt.token_name)
+        self.session_stats_lbl.setText(
+            "Events: %d | Hosts: %d | Tokens: %d" % (
+                len(self.session_entries), len(hosts), len(tokens)))
+
+    # --- Sessions tab UI actions ---
+
+    def _clear_sessions(self, event):
+        self.session_entries[:] = []
+        self.session_hosts.clear()
+        self.session_token_names.clear()
+        self.session_table_model.fireTableDataChanged()
+        self.session_detail_pane.getStyledDocument().remove(
+            0, self.session_detail_pane.getStyledDocument().getLength())
+        self._update_session_stats()
+        model = self.session_token_combo.getModel()
+        model.removeAllElements()
+        model.addElement("All")
+
+    def _filter_sessions(self):
+        """Apply host and token name filters to the session table."""
+        host_filt = self.session_host_filter.getText().strip().lower()
+        token_sel = str(self.session_token_combo.getSelectedItem() or "All")
+
+        class SessionRowFilter(RowFilter):
+            def __init__(self, host_query, token_query, entries):
+                self.host_query = host_query
+                self.token_query = token_query
+                self.entries = entries
+
+            def include(self, entry):
+                idx = entry.getIdentifier()
+                if idx < 0 or idx >= len(self.entries):
+                    return True
+                evt = self.entries[idx]
+                if self.host_query and self.host_query not in evt.host.lower():
+                    return False
+                if self.token_query != "All" and evt.token_name != self.token_query:
+                    return False
+                return True
+
+        self.session_sorter.setRowFilter(
+            SessionRowFilter(host_filt, token_sel, self.session_entries))
+
+    def _show_session_details(self, model_row):
+        """Render detailed session event info into the detail pane."""
+        if model_row < 0 or model_row >= len(self.session_entries):
+            return
+        evt = self.session_entries[model_row]
+        doc = self.session_detail_pane.getStyledDocument()
+        doc.remove(0, doc.getLength())
+
+        def add(text, style):
+            doc.insertString(doc.getLength(), text, style)
+
+        add("SESSION EVENT DETAILS\n", self._style_request_line)
+        add("=" * 60 + "\n\n", self._style_json_punct)
+
+        add("Host:         ", self._style_session_label)
+        add(evt.host + "\n", self._style_session_value)
+
+        add("URL:          ", self._style_session_label)
+        add(evt.url + "\n", self._style_session_value)
+
+        add("Time:         ", self._style_session_label)
+        add(evt.timestamp + "\n", self._style_session_value)
+
+        add("Header:       ", self._style_session_label)
+        add(evt.raw_header + "\n", self._style_session_value)
+
+        add("\nEvent Type:   ", self._style_session_label)
+        # Color-code event type
+        if "New" in evt.event_type:
+            add(evt.event_type + "\n", self._style_session_good)
+        elif "Expired" in evt.event_type or "Deleted" in evt.event_type:
+            add(evt.event_type + "\n", self._style_session_warn)
+        elif "Renewed" in evt.event_type or "Changed" in evt.event_type:
+            add(evt.event_type + "\n", self._style_session_info)
+        else:
+            add(evt.event_type + "\n", self._style_session_value)
+
+        add("\nToken Name:   ", self._style_session_label)
+        add(evt.token_name + "\n", self._style_session_value)
+
+        add("\nToken Value:\n", self._style_session_label)
+        add(evt.token_value + "\n", self._style_session_value)
+
+        # Previous value comparison
+        if evt.prev_value and evt.prev_value != evt.token_value:
+            add("\nPrevious Value:\n", self._style_session_label)
+            add(evt.prev_value + "\n", self._style_json_string)
+            # Show diff summary
+            if len(evt.prev_value) == len(evt.token_value):
+                diffs = sum(1 for a, b in zip(evt.prev_value, evt.token_value) if a != b)
+                add("\nCharacters Changed:  ", self._style_session_label)
+                add("%d / %d\n" % (diffs, len(evt.token_value)), self._style_session_info)
+            else:
+                add("\nLength Change:  ", self._style_session_label)
+                add("%d -> %d\n" % (len(evt.prev_value), len(evt.token_value)), self._style_session_info)
+
+        # Attributes (Set-Cookie only)
+        if evt.attributes:
+            add("\nCookie Attributes:\n", self._style_session_label)
+            for attr in evt.attributes.split(';'):
+                attr = attr.strip()
+                if not attr:
+                    continue
+                add("  - ", self._style_json_punct)
+                attr_lower = attr.lower()
+                if attr_lower in ('httponly', 'secure'):
+                    add(attr + "\n", self._style_session_good)
+                elif attr_lower.startswith('samesite'):
+                    if 'none' in attr_lower:
+                        add(attr + " (WEAK)\n", self._style_session_warn)
+                    else:
+                        add(attr + "\n", self._style_session_good)
+                elif attr_lower.startswith('max-age') or attr_lower.startswith('expires'):
+                    add(attr + "\n", self._style_session_value)
+                elif attr_lower.startswith('path') or attr_lower.startswith('domain'):
+                    add(attr + "\n", self._style_session_value)
+                else:
+                    add(attr + "\n", self._style_body)
+
+        # Analysis flags
+        add("\nAnalysis Flags:\n", self._style_session_label)
+        if evt.flags:
+            for flag in evt.flags.split():
+                if flag.startswith('!'):
+                    add("  [!] " + flag + "\n", self._style_session_warn)
+                elif flag in ('JWT?', 'SessionID'):
+                    add("  [*] " + flag + "\n", self._style_session_info)
+                elif flag.startswith('H='):
+                    try:
+                        h_val = float(flag.split('=')[1])
+                        if h_val < 3.0:
+                            add("  [!] Entropy: %.1f (LOW — weak token!)\n" % h_val, self._style_session_warn)
+                        elif h_val < 4.5:
+                            add("  [~] Entropy: %.1f (moderate)\n" % h_val, self._style_session_info)
+                        else:
+                            add("  [+] Entropy: %.1f (good)\n" % h_val, self._style_session_good)
+                    except:
+                        add("  " + flag + "\n", self._style_body)
+                else:
+                    add("  " + flag + "\n", self._style_body)
+        else:
+            add("  (none)\n", self._style_body)
+
+        # Token history for this host+name
+        hist_key = evt.host
+        if hist_key in self.session_hosts and evt.token_name in self.session_hosts[hist_key]:
+            history = self.session_hosts[hist_key][evt.token_name]
+            unique = []
+            seen = set()
+            for v in history:
+                if v not in seen:
+                    unique.append(v)
+                    seen.add(v)
+            if len(unique) > 1:
+                add("\nToken History (%d unique values):\n" % len(unique), self._style_session_label)
+                for i, v in enumerate(unique[-10:]):  # show last 10
+                    idx_display = len(unique) - 10 + i if len(unique) > 10 else i
+                    add("  [%d] " % (idx_display + 1), self._style_json_punct)
+                    # Truncate very long values
+                    display_v = v if len(v) <= 80 else v[:77] + "..."
+                    add(display_v + "\n", self._style_session_value)
+
+        self.session_detail_pane.setCaretPosition(0)
+
+    def _export_session_report(self, event):
+        """Export a full session analysis report."""
+        if not self.session_entries:
+            JOptionPane.showMessageDialog(self.main_panel, "No session events to export.")
+            return
+
+        self.export_count += 1
+        timestamp = datetime.datetime.now().strftime("%H-%M-%S")
+        filepath = "%s/session_report_%s.txt" % (self.export_dir, timestamp)
+
+        try:
+            file_obj = File(filepath)
+            writer = BufferedWriter(FileWriter(file_obj))
+            writer.write("SESSION MANAGEMENT ANALYSIS REPORT\n")
+            writer.write("Generated: %s\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            writer.write("=" * 70 + "\n\n")
+
+            # Summary
+            hosts = set()
+            tokens = set()
+            for evt in self.session_entries:
+                hosts.add(evt.host)
+                tokens.add(evt.token_name)
+
+            writer.write("SUMMARY\n")
+            writer.write("-" * 40 + "\n")
+            writer.write("Total Events: %d\n" % len(self.session_entries))
+            writer.write("Unique Hosts: %d\n" % len(hosts))
+            writer.write("Unique Tokens: %d\n\n" % len(tokens))
+
+            # Security findings
+            writer.write("SECURITY FINDINGS\n")
+            writer.write("-" * 40 + "\n")
+            for evt in self.session_entries:
+                issues = []
+                if '!HttpOnly' in evt.flags:
+                    issues.append("Missing HttpOnly flag")
+                if '!Secure' in evt.flags:
+                    issues.append("Missing Secure flag")
+                if '!SameSite' in evt.flags:
+                    issues.append("Missing SameSite attribute")
+                if 'H=' in evt.flags:
+                    try:
+                        h_str = [f for f in evt.flags.split() if f.startswith('H=')][0]
+                        h_val = float(h_str.split('=')[1])
+                        if h_val < 3.0:
+                            issues.append("Low entropy (%.1f)" % h_val)
+                    except:
+                        pass
+                if issues:
+                    writer.write("  [%s] %s @ %s: %s\n" % (
+                        evt.event_type, evt.token_name, evt.host, ", ".join(issues)))
+
+            writer.write("\n\nDETAILED EVENTS\n")
+            writer.write("=" * 70 + "\n")
+            for i, evt in enumerate(self.session_entries):
+                writer.write("\n#%d | %s | %s | %s\n" % (i+1, evt.timestamp, evt.host, evt.event_type))
+                writer.write("Token: %s = %s\n" % (evt.token_name, evt.token_value))
+                writer.write("Flags: %s\n" % evt.flags)
+                if evt.attributes:
+                    writer.write("Attributes: %s\n" % evt.attributes)
+                writer.write("-" * 40 + "\n")
+
+            writer.close()
+            JOptionPane.showMessageDialog(self.main_panel,
+                "Session report exported to:\n%s" % filepath)
+        except Exception as e:
+            JOptionPane.showMessageDialog(self.main_panel,
+                "Export failed: %s" % str(e), "Error", JOptionPane.ERROR_MESSAGE)
+
     def getTabCaption(self): return "Enhanced Logger"
     def getUiComponent(self): return self.main_panel
 
@@ -1605,3 +2183,53 @@ class LogEntry:
             lines.append("")
             lines.append(self.response_body)
         return '\n'.join(lines)
+
+
+# --- Session Data Structures ---
+
+class SessionEvent:
+    """Represents a single cookie/token event observed in traffic."""
+    def __init__(self, entry_id, timestamp, host, event_type, token_name,
+                 token_value, url, flags, prev_value, raw_header, attributes):
+        self.entry_id = entry_id
+        self.timestamp = timestamp
+        self.host = host
+        self.event_type = event_type      # New, Renewed, Expired, Sent, Changed, etc.
+        self.token_name = token_name
+        self.token_value = token_value
+        self.url = url
+        self.flags = flags                # Analysis flags string
+        self.prev_value = prev_value      # Previous token value (for diff)
+        self.raw_header = raw_header      # Cookie or Set-Cookie
+        self.attributes = attributes      # Raw Set-Cookie attributes
+
+
+class SessionTableModel(AbstractTableModel):
+    """Table model for the sessions tab."""
+    def __init__(self, entries):
+        self.entries = entries
+        self.column_names = ["#", "Time", "Host", "Event", "Token Name", "Token Value", "Flags"]
+
+    def getRowCount(self): return len(self.entries)
+    def getColumnCount(self): return len(self.column_names)
+    def getColumnName(self, column): return self.column_names[column]
+
+    def getColumnClass(self, column):
+        if column == 0:
+            return Integer
+        return String
+
+    def getValueAt(self, row, column):
+        if row < 0 or row >= len(self.entries):
+            return ""
+        evt = self.entries[row]
+        if column == 0: return row + 1
+        if column == 1: return evt.timestamp
+        if column == 2: return evt.host
+        if column == 3: return evt.event_type
+        if column == 4: return evt.token_name
+        if column == 5:
+            v = evt.token_value
+            return v if len(v) <= 60 else v[:57] + "..."
+        if column == 6: return evt.flags
+        return ""
