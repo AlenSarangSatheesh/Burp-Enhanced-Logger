@@ -113,6 +113,12 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         self.total_requests = 0  # FIX: Track absolute ID correctly
         self.filter_config = FilterConfig()
         self.export_dir = self.DEFAULT_EXPORT_DIR
+        
+        # Load saved export directory if available
+        saved_path = callbacks.loadExtensionSetting("export_dir")
+        if saved_path:
+            self.export_dir = saved_path
+
         self.export_count = 0
         
         callbacks.setExtensionName("Request/Response Logger Enhanced")
@@ -166,6 +172,8 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         self.create_ui()
         callbacks.registerHttpListener(self)
         callbacks.addSuiteTab(self)
+        
+        self._initialize_export_count()
         
         print("[+] Enhanced Logger ready. (Proxy Mode: Captures all, optional Scope filter)")
     
@@ -643,6 +651,8 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
         btn_panel = JPanel()
         def save_action(evt):
             self.export_dir = path_field.getText().strip()
+            self._callbacks.saveExtensionSetting("export_dir", self.export_dir)
+            self._initialize_export_count()
             dialog.dispose()
         def cancel_action(evt):
             dialog.dispose()
@@ -1291,6 +1301,31 @@ class BurpExtender(IBurpExtender, IHttpListener, ITab):
             JOptionPane.showMessageDialog(self.main_panel, "Exported %d filtered entry(ies) to:\n%s" % (row_count, filepath))
         except Exception as e:
             JOptionPane.showMessageDialog(self.main_panel, "Export failed: %s" % str(e), "Error", JOptionPane.ERROR_MESSAGE)
+
+    def _initialize_export_count(self):
+        """Scan the export directory to find the last used number."""
+        try:
+            folder = File(self.export_dir)
+            if not folder.exists() or not folder.isDirectory():
+                self.export_count = 0
+                return
+
+            max_num = 0
+            files = folder.listFiles()
+            if files:
+                for f in files:
+                    name = f.getName()
+                    # Look for pattern: "[number] [anything].txt"
+                    match = re.match(r'^(\d+)\s+.*\.txt$', name)
+                    if match:
+                        num = int(match.group(1))
+                        if num > max_num:
+                            max_num = num
+            
+            self.export_count = max_num
+        except Exception as e:
+            print("[-] Error initializing export count: " + str(e))
+            self.export_count = 0
 
     # =====================================================================
     #  S E S S I O N S   T A B
